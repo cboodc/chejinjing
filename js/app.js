@@ -1,0 +1,1076 @@
+/* 车进京 · 个人版 v0.1 —— 纯静态 PWA 主逻辑 */
+(function () {
+  'use strict';
+
+  var CFG = window.CJJ_CONFIG || {};
+  var G = window.CjjGeo;
+
+  // ---------------- 小工具 ----------------
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+  function loadJSON(key, fallback) {
+    try { var v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; }
+  }
+  function saveJSON(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { /* 忽略配额/隐私模式异常 */ }
+  }
+  function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+  function fmtTime(sec) {
+    if (!sec && sec !== 0) return '--';
+    sec = Math.round(sec);
+    var h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+    if (h > 0) return h + ' 小时 ' + (m > 0 ? m + ' 分钟' : '');
+    return Math.max(1, m) + ' 分钟';
+  }
+  function fmtDate(ts) {
+    try {
+      var d = new Date(ts);
+      var p = function (n) { return n < 10 ? '0' + n : '' + n; };
+      return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+    } catch (e) { return ''; }
+  }
+
+  var KEYS = {
+    feedback: 'cjj.feedback.v1',
+    history: 'cjj.history.v1',
+    places: 'cjj.places.v1',
+    settings: 'cjj.settings.v1'
+  };
+
+  var state = {
+    map: null,
+    amapReady: false,
+    cameras: [],
+    camById: {},
+    version: '',
+    updatedAt: '',
+    dataCount: 0,
+    filterMode: 'all',
+    layers: {},          // 分组海量点图层
+    feedback: loadJSON(KEYS.feedback, {}),
+    history: loadJSON(KEYS.history, []),
+    places: loadJSON(KEYS.places, []),
+    settings: Object.assign({ permitValid: false, ignoreOuter: false }, loadJSON(KEYS.settings, {})),
+    selectedCamera: null,
+    viewPlace: null,
+    origin: null,        // null 表示“我的位置”
+    dest: null,
+    routes: [],
+    activeRouteIdx: 0,
+    expandedIdx: -1,
+    overlays: [],
+    userLoc: null,
+    userMarker: null,
+    geoWatching: false,
+    geolocation: null,
+    placeSearch: null,
+    geocoder: null,
+    search: { mode: null, seq: 0, timer: null, results: [], hint: '' },
+    pickMode: null,
+    openSheetId: null
+  };
+
+  // ---------------- 启动 ----------------
+  function boot(text) { var el = $('bootText'); if (el) el.textContent = text; }
+  function hideBoot() { var b = $('boot'); if (b) b.classList.add('hide'); }
+
+  window.addEventListener('load', function () {
+    bindEvents();
+    registerSW();
+    loadCameraData().then(function () {
+      updateMapInfo();
+      boot('正在加载地图…');
+      return loadAMap();
+    }).then(function () {
+      state.amapReady = true;
+      initMap();
+      hideBoot();
+      checkUpdate(false);
+    }).catch(function (err) {
+      hideBoot();
+      showMapError(err && err.message ? err.message : String(err));
+    });
+  });
+
+  function loadAMap() {
+    return new Promise(function (resolve, reject) {
+      if (window.AMap && window.AMap.Map) return resolve(window.AMap);
+      var s = document.createElement('script');
+      s.src = 'https://webapi.amap.com/maps?v=2.0&key=' + encodeURIComponent(CFG.amapKey) + '&plugin=' + encodeURIComponent(CFG.amapPlugins || '');
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return; done = true;
+        reject(new Error('高德地图加载超时：请检查网络，或确认高德 Key 域名白名单包含 cboodc.github.io'));
+      }, 15000);
+      s.onload = function () {
+        if (done) return; done = true; clearTimeout(timer);
+        if (window.AMap && window.AMap.Map) resolve(window.AMap);
+        else reject(new Error('高德地图返回异常：请确认 Key 的域名白名单包含 cboodc.github.io，且安全密钥正确'));
+      };
+      s.onerror = function () {
+        if (done) return; done = true; clearTimeout(timer);
+        reject(new Error('高德地图脚本加载失败：请检查网络，或确认高德 Key 域名白名单包含 cboodc.github.io'));
+      };
+      document.head.appendChild(s);
+    });
+  }
+
+  function showMapError(msg) {
+    var el = $('mapError');
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    var info = $('mapInfo');
+    if (info) info.textContent = '摄像头数据已加载（' + state.cameras.length + ' 条），地图不可用';
+  }
+
+  // ---------------- 数据 ----------------
+  function loadCameraData() {
+    return fetch('data/cameras.json').then(function (r) {
+      if (!r.ok) throw new Error('摄像头数据加载失败（HTTP ' + r.status + '）');
+      return r.json();
+    }).then(function (doc) {
+      applyCameraDoc(doc);
+    });
+  }
+
+  function applyCameraDoc(doc) {
+    state.cameras = doc.data || [];
+    state.camById = {};
+    for (var i = 0; i < state.cameras.length; i++) state.camById[state.cameras[i].id] = state.cameras[i];
+    state.version = doc.version || '';
+    state.updatedAt = doc.updatedAt || '';
+    state.dataCount = state.cameras.length;
+    renderFilterCounts();
+    if (state.amapReady) { applyFilters(); reanalyzeRoutes(); }
+    if (state.selectedCamera) renderCameraSheet(state.selectedCamera);
+  }
+
+  function checkUpdate(manual) {
+    return fetch('data/version.json?t=' + Date.now(), { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (meta) {
+      if (meta && meta.version && meta.version !== state.version) {
+        return fetch('data/cameras.json?t=' + Date.now(), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (doc) {
+          applyCameraDoc(doc);
+          updateMapInfo();
+          renderMine();
+          toast('摄像头数据已更新：' + doc.count + ' 条（' + doc.version + '）');
+        });
+      }
+      if (manual) toast('已是最新数据（' + state.version + '）');
+    }).catch(function (e) {
+      if (manual) toast('检查更新失败：' + (e && e.message ? e.message : '网络异常'));
+    });
+  }
+
+  function updateMapInfo() {
+    var el = $('mapInfo');
+    if (!el) return;
+    el.textContent = '数据 ' + (state.version || '-') + ' · 共 ' + state.cameras.length + ' 个点';
+  }
+
+  // ---------------- 地图 ----------------
+  function initMap() {
+    var AMap = window.AMap;
+    state.map = new AMap.Map('map', {
+      zoom: CFG.defaultZoom || 11,
+      center: CFG.defaultCenter || [116.4074, 39.9042],
+      viewMode: '2D',
+      resizeEnable: true,
+      doubleClickZoom: true
+    });
+    state.map.on('click', onMapClick);
+    createLayers();
+    applyFilters();
+  }
+
+  var LAYER_DEFS = [
+    { key: 'general', color: 'blue', z: 112, pred: function (c) { return !c.inactive && !c.peak && c.scope !== 'outer'; } },
+    { key: 'outer', color: 'teal', z: 111, pred: function (c) { return !c.inactive && !c.peak && c.scope === 'outer'; } },
+    { key: 'peak', color: 'orange', z: 113, pred: function (c) { return !c.inactive && c.peak; } },
+    { key: 'inactive', color: 'gray', z: 110, pred: function (c) { return !!c.inactive; } }
+  ];
+
+  function createLayers() {
+    var AMap = window.AMap;
+    LAYER_DEFS.forEach(function (def) {
+      var style = [{
+        url: 'icons/dot-' + def.color + '.svg',
+        anchor: new AMap.Pixel(5, 5),
+        size: new AMap.Size(10, 10)
+      }];
+      var layer = new AMap.MassMarks([], {
+        opacity: 0.9,
+        zIndex: def.z,
+        cursor: 'pointer',
+        style: style
+      });
+      layer.setMap(state.map);
+      layer.on('click', function (e) {
+        // 地图选点模式下，点到摄像头也按“选这个位置”处理
+        if (state.pickMode) {
+          var llp = e && e.data && e.data.lnglat;
+          if (llp) {
+            var p2 = window.CjjGeo.toLngLat(llp);
+            pickAt(p2.lng, p2.lat);
+            return;
+          }
+        }
+        var id = e && e.data && e.data.id;
+        if (!id) {
+          var ll = e && e.data && e.data.lnglat;
+          if (ll) {
+            var c = nearestCamera(window.CjjGeo.toLngLat(ll), 80);
+            if (c) id = c.id;
+          }
+        }
+        if (id && state.camById[id]) {
+          openCamera(id);
+        }
+      });
+      state.layers[def.key] = layer;
+    });
+  }
+
+  function nearestCamera(pt, maxMeters) {
+    var best = null, bestD = maxMeters || 80;
+    for (var i = 0; i < state.cameras.length; i++) {
+      var c = state.cameras[i];
+      var dx = (c.lng - pt.lng) * 111319.49 * Math.cos(pt.lat * Math.PI / 180);
+      var dy = (c.lat - pt.lat) * 111319.49;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+  }
+
+  var FILTERS = {
+    all: function (c) { return !c.inactive; },
+    peak: function (c) { return !c.inactive && !!c.peak; },
+    outer: function (c) { return !c.inactive && c.scope === 'outer'; },
+    inactive: function (c) { return !!c.inactive; }
+  };
+
+  function renderFilterCounts() {
+    var counts = { all: 0, peak: 0, outer: 0, inactive: 0 };
+    for (var i = 0; i < state.cameras.length; i++) {
+      var c = state.cameras[i];
+      if (c.inactive) { counts.inactive++; continue; }
+      counts.all++;
+      if (c.peak) counts.peak++;
+      if (c.scope === 'outer') counts.outer++;
+    }
+    var chips = document.querySelectorAll('#filterChips .chip');
+    Array.prototype.forEach.call(chips, function (chip) {
+      var em = chip.querySelector('em');
+      if (em) em.textContent = counts[chip.dataset.mode] != null ? counts[chip.dataset.mode] : '';
+    });
+  }
+
+  function applyFilters() {
+    if (!state.map) return;
+    var pred = FILTERS[state.filterMode] || FILTERS.all;
+    var shown = 0;
+    LAYER_DEFS.forEach(function (def) {
+      var layer = state.layers[def.key];
+      if (!layer) return;
+      var data = [];
+      for (var i = 0; i < state.cameras.length; i++) {
+        var c = state.cameras[i];
+        if (pred(c) && def.pred(c)) data.push({ lnglat: [c.lng, c.lat], id: c.id });
+      }
+      shown += data.length;
+      try {
+        layer.setData(data);
+        if (data.length) layer.show(); else layer.hide();
+      } catch (e) { /* 忽略单层异常 */ }
+    });
+    var info = $('mapInfo');
+    if (info) info.textContent = '显示 ' + shown + ' · 共 ' + state.cameras.length + ' 点';
+  }
+
+  function onMapClick(e) {
+    hidePlaceCard();
+    if (state.pickMode) {
+      pickAt(e.lnglat.getLng(), e.lnglat.getLat());
+      return;
+    }
+    closeAllSheets();
+  }
+
+  /** 地图选点：反查地址后作为地点返回 */
+  function pickAt(lng, lat) {
+    if (!state.pickMode) return;
+    var mode = state.pickMode;
+    state.pickMode = null;
+    reverseGeocode(lng, lat).then(function (name) {
+      chooseLocation({ name: name, address: '', lng: lng, lat: lat }, mode);
+    });
+  }
+
+  function reverseGeocode(lng, lat) {
+    return new Promise(function (resolve) {
+      if (!window.AMap || !AMap.Geocoder) return resolve('地图选点');
+      if (!state.geocoder) state.geocoder = new AMap.Geocoder({ radius: 150 });
+      state.geocoder.getAddress([lng, lat], function (status, result) {
+        var name = '地图选点';
+        if (status === 'complete' && result && result.regeocode) {
+          var rg = result.regeocode;
+          var poi = rg.pois && rg.pois.length ? rg.pois[0] : null;
+          if (poi && poi.name) name = poi.name;
+          else if (rg.formattedAddress) name = rg.formattedAddress;
+        }
+        resolve(name);
+      });
+    });
+  }
+
+  // ---------------- 弹层控制 ----------------
+  function openSheet(id) {
+    if (state.openSheetId && state.openSheetId !== id) {
+      var prev = $(state.openSheetId);
+      if (prev) prev.classList.remove('open');
+    }
+    state.openSheetId = id;
+    var el = $(id);
+    if (el) el.classList.add('open');
+    document.body.classList.add('sheet-open');
+  }
+  function closeSheet(id) {
+    var el = $(id);
+    if (el) el.classList.remove('open');
+    if (state.openSheetId === id) state.openSheetId = null;
+    if (!document.querySelector('.sheet.open')) document.body.classList.remove('sheet-open');
+  }
+  function closeAllSheets() {
+    Array.prototype.forEach.call(document.querySelectorAll('.sheet.open'), function (el) { el.classList.remove('open'); });
+    state.openSheetId = null;
+    state.pickMode = null;
+    document.body.classList.remove('sheet-open');
+  }
+
+  var toastTimer = null;
+  function toast(msg) {
+    var el = $('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2400);
+  }
+
+  // ---------------- 摄像头详情 ----------------
+  function openCamera(id) {
+    var c = state.camById[id];
+    if (!c) return;
+    state.selectedCamera = c;
+    renderCameraSheet(c);
+    openSheet('sheetCamera');
+    if (state.map) {
+      var z = Math.max(state.map.getZoom(), 14);
+      state.map.setZoomAndCenter(z, [c.lng, c.lat]);
+    }
+  }
+
+  function renderCameraSheet(c) {
+    $('camTitle').textContent = c.name;
+    var badges = [];
+    if (c.inactive) badges.push('<span class="badge gray">已失效/存疑</span>');
+    if (c.peak) badges.push('<span class="badge orange">高峰限行</span>');
+    else if (c.scope === 'outer') badges.push('<span class="badge teal">六环外</span>');
+    else badges.push('<span class="badge blue">进京证</span>');
+    if (c.scope === 'outer' && c.peak) badges.push('<span class="badge teal">六环外</span>');
+    if (c.trial) badges.push('<span class="badge gray">试用期/待核实</span>');
+    var fb = state.feedback[c.id];
+    if (fb) {
+      var map = { caught: ['red', '你标记：我被拍了'], passed: ['teal', '你标记：走过没事'], removed: ['gray', '你标记：已拆除/不拍'] };
+      if (map[fb.type]) badges.push('<span class="badge ' + map[fb.type][0] + '">' + map[fb.type][1] + '</span>');
+    }
+    $('camBadges').innerHTML = badges.join('');
+    $('camMeta').textContent = '坐标 ' + c.lng.toFixed(5) + ', ' + c.lat.toFixed(5) +
+      ' · 抓拍方向：' + G.dirsLabel(c.dirs) + (c.district ? ' · ' + c.district : '');
+    var noteEl = $('camNote');
+    if (c.text) { noteEl.textContent = '车友备注：' + c.text; noteEl.classList.remove('hidden'); }
+    else noteEl.classList.add('hidden');
+
+    Array.prototype.forEach.call(document.querySelectorAll('#camFeedback .fb-btn'), function (btn) {
+      btn.classList.toggle('selected', !!(fb && fb.type === btn.dataset.fb));
+    });
+  }
+
+  function setFeedback(type) {
+    var c = state.selectedCamera;
+    if (!c) return;
+    if (state.feedback[c.id] && state.feedback[c.id].type === type) {
+      delete state.feedback[c.id];
+      toast('已取消本机标记');
+    } else {
+      state.feedback[c.id] = { type: type, at: Date.now() };
+      toast('已记录到本机');
+    }
+    saveJSON(KEYS.feedback, state.feedback);
+    renderCameraSheet(c);
+    if (state.routes.length) reanalyzeRoutes();
+  }
+
+  // ---------------- 地点搜索 ----------------
+  function openSearch(mode) {
+    state.search.mode = mode;
+    state.search.results = [];
+    state.search.seq++;
+    var input = $('searchInput');
+    input.value = '';
+    $('searchResults').innerHTML = '<div class="search-empty">输入地点名称开始搜索<br>例如：国贸、北京南站、天安门</div>';
+    var hints = { dest: '选择终点', origin: '选择起点', view: '搜索地点', favorite: '收藏常用地点' };
+    $('searchHint').textContent = hints[mode] || '搜索地点';
+    openSheet('sheetSearch');
+    setTimeout(function () { try { input.focus(); } catch (e) {} }, 180);
+  }
+
+  function doSearch(keyword) {
+    keyword = (keyword || '').trim();
+    var seq = ++state.search.seq;
+    if (keyword.length < 2) {
+      $('searchResults').innerHTML = '<div class="search-empty">至少输入 2 个字再搜索<br>也可以点右上角“在地图上选点”</div>';
+      return;
+    }
+    if (!window.AMap || !AMap.PlaceSearch) {
+      $('searchResults').innerHTML = '<div class="search-empty">地图服务未加载，无法搜索地点</div>';
+      return;
+    }
+    if (!state.placeSearch) {
+      state.placeSearch = new AMap.PlaceSearch({ pageSize: 12, pageIndex: 1, extensions: 'base' });
+    }
+    $('searchResults').innerHTML = '<div class="search-loading">搜索中…</div>';
+    state.placeSearch.search(keyword, function (status, result) {
+      if (seq !== state.search.seq) return;
+      var box = $('searchResults');
+      if (status === 'complete' && result && result.poiList && result.poiList.pois && result.poiList.pois.length) {
+        var list = [];
+        for (var i = 0; i < result.poiList.pois.length; i++) {
+          var p = result.poiList.pois[i];
+          if (!p.location) continue;
+          var lng = typeof p.location.getLng === 'function' ? p.location.getLng() : p.location.lng;
+          var lat = typeof p.location.getLat === 'function' ? p.location.getLat() : p.location.lat;
+          list.push({
+            name: p.name || '未命名地点',
+            address: [p.pname, p.cityname && p.cityname !== p.pname ? p.cityname : '', p.adname, p.address].filter(Boolean).join(' '),
+            lng: +lng, lat: +lat
+          });
+        }
+        state.search.results = list;
+        if (!list.length) { box.innerHTML = '<div class="search-empty">没有找到相关地点</div>'; return; }
+        box.innerHTML = list.map(function (poi, idx) {
+          return '<div class="poi-item" data-idx="' + idx + '"><div class="poi-name">' + esc(poi.name) + '</div><div class="poi-addr">' + esc(poi.address) + '</div></div>';
+        }).join('');
+      } else if (status === 'no_data') {
+        box.innerHTML = '<div class="search-empty">没有找到相关地点，换个关键词试试</div>';
+      } else {
+        box.innerHTML = '<div class="search-empty">搜索失败：请检查网络后重试</div>';
+      }
+    });
+  }
+
+  function chooseLocation(loc, explicitMode) {
+    var mode = explicitMode || state.search.mode;
+    closeSheet('sheetSearch');
+    if (mode === 'origin') {
+      state.origin = loc;
+      renderRouteInputs();
+      openSheet('sheetRoute');
+      toast('起点已设为：' + loc.name);
+    } else if (mode === 'dest') {
+      state.dest = loc;
+      renderRouteInputs();
+      openSheet('sheetRoute');
+      toast('终点已设为：' + loc.name);
+    } else if (mode === 'favorite') {
+      addPlace(loc);
+      renderMine();
+      openSheet('sheetMine');
+    } else {
+      showPlaceCard(loc);
+    }
+  }
+
+  function showPlaceCard(loc) {
+    state.viewPlace = loc;
+    $('placeName').textContent = loc.name;
+    $('placeAddr').textContent = loc.address || ('坐标 ' + loc.lng.toFixed(5) + ', ' + loc.lat.toFixed(5));
+    $('placeCard').classList.remove('hidden');
+    if (state.map) state.map.setZoomAndCenter(15, [loc.lng, loc.lat], true);
+  }
+  function hidePlaceCard() {
+    state.viewPlace = null;
+    var el = $('placeCard');
+    if (el) el.classList.add('hidden');
+  }
+
+  // ---------------- 定位 ----------------
+  function getMyLocation(silent) {
+    return new Promise(function (resolve, reject) {
+      if (!window.AMap || !AMap.Geolocation) return reject(new Error('定位组件未加载'));
+      if (!state.geolocation) {
+        state.geolocation = new AMap.Geolocation({
+          enableHighAccuracy: true,
+          timeout: 10000,
+          showButton: false,
+          showMarker: false,
+          showCircle: false,
+          panToLocation: false
+        });
+      }
+      state.geolocation.getCurrentPosition(function (status, result) {
+        if (status === 'complete' && result && result.position) {
+          var lng = typeof result.position.getLng === 'function' ? result.position.getLng() : result.position.lng;
+          var lat = typeof result.position.getLat === 'function' ? result.position.getLat() : result.position.lat;
+          state.userLoc = { lng: +lng, lat: +lat };
+          drawUserMarker();
+          resolve({ name: '我的位置', lng: +lng, lat: +lat, address: result.formattedAddress || '' });
+        } else {
+          var msg = (result && result.message) ? result.message : '定位失败';
+          if (!silent) toast('定位失败：' + msg + '（请允许定位权限并开启 GPS）');
+          reject(new Error(msg));
+        }
+      });
+    });
+  }
+
+  function drawUserMarker() {
+    if (!state.map || !state.userLoc || !window.AMap) return;
+    if (state.userMarker) { state.map.remove(state.userMarker); state.userMarker = null; }
+    var p = [state.userLoc.lng, state.userLoc.lat];
+    state.userMarker = new AMap.CircleMarker({
+      center: p, radius: 7, strokeColor: '#fff', strokeWeight: 3,
+      fillColor: '#1677ff', fillOpacity: 1, zIndex: 90
+    });
+    state.map.add(state.userMarker);
+  }
+
+  function locateMe() {
+    var btn = $('locateBtn');
+    btn.classList.add('busy');
+    getMyLocation(false).then(function (loc) {
+      if (state.map) state.map.setZoomAndCenter(14, [loc.lng, loc.lat]);
+      toast('已定位到当前位置');
+    }).catch(function () {}).then(function () { btn.classList.remove('busy'); });
+  }
+
+  // ---------------- 路线规划 ----------------
+  function routeOptions() {
+    return {
+      radius: 35,
+      dirTolerance: 45,
+      ignoreOuter: !!state.settings.ignoreOuter,
+      permitValid: !!state.settings.permitValid,
+      feedback: state.feedback
+    };
+  }
+
+  function renderRouteInputs() {
+    var of = $('originField'), df = $('destField');
+    if (state.origin) { of.textContent = state.origin.name; of.classList.remove('placeholder'); }
+    else { of.textContent = '我的位置（自动定位）'; of.classList.add('placeholder'); }
+    if (state.dest) { df.textContent = state.dest.name; df.classList.remove('placeholder'); }
+    else { df.textContent = '选择终点'; df.classList.add('placeholder'); }
+    $('optPermit').checked = !!state.settings.permitValid;
+    $('optIgnoreOuter').checked = !!state.settings.ignoreOuter;
+  }
+
+  function planRoutes() {
+    var AMap = window.AMap;
+    var statusEl = $('routeStatus');
+    var btn = $('planBtn');
+    if (!state.dest) { toast('请先选择终点'); openSearch('dest'); return; }
+    if (!AMap || !AMap.Driving) { statusEl.textContent = '地图服务未加载，无法规划路线'; statusEl.className = 'route-status error'; return; }
+
+    statusEl.className = 'route-status';
+    statusEl.textContent = '正在定位并规划路线…';
+    $('routeResults').innerHTML = '';
+    btn.disabled = true;
+
+    var originPromise = state.origin ? Promise.resolve(state.origin) : getMyLocation(false);
+    originPromise.then(function (origin) {
+      statusEl.textContent = '正在规划路线…';
+      return new Promise(function (resolve, reject) {
+        var driving;
+        try {
+          var policy = (AMap.DrivingPolicy && AMap.DrivingPolicy.LEAST_TIME != null) ? AMap.DrivingPolicy.LEAST_TIME : 0;
+          driving = new AMap.Driving({ policy: policy, hideMarkers: true });
+        } catch (e) { reject(e); return; }
+        driving.search([origin.lng, origin.lat], [state.dest.lng, state.dest.lat], function (status, result) {
+          if (status === 'complete' && result && result.routes && result.routes.length) resolve({ origin: origin, result: result });
+          else reject(new Error('路线规划失败：' + ((result && result.info) ? result.info : status)));
+        });
+      });
+    }).then(function (out) {
+      var origin = out.origin, result = out.result;
+      var routes = [];
+      var maxN = Math.min(result.routes.length, 3);
+      for (var i = 0; i < maxN; i++) {
+        var r = result.routes[i];
+        if (!r || !r.steps || !r.steps.length) continue;
+        var geo = G.routeFromSteps(r.steps);
+        if (geo.points.length < 2) continue;
+        var analysis = G.matchRoute(geo, state.cameras, routeOptions());
+        routes.push({
+          idx: routes.length,
+          dist: r.distance,
+          time: r.time,
+          tolls: r.tolls,
+          strategy: r.strategy,
+          geo: geo,
+          hits: analysis.hits,
+          summary: analysis.summary
+        });
+      }
+      if (!routes.length) throw new Error('没有可用的路线方案');
+      state.routes = routes;
+      state.activeRouteIdx = 0;
+      state.expandedIdx = -1;
+      state.lastPlan = { origin: origin, dest: state.dest };
+      statusEl.textContent = routes.length > 1
+        ? '共 ' + routes.length + ' 条方案，默认选中第 1 条；点击卡片可切换。'
+        : '已规划推荐路线，地图上标出了沿线风险点。';
+      saveHistory(origin, state.dest, routes);
+      renderRouteCards();
+      selectRoute(0);
+    }).catch(function (err) {
+      statusEl.className = 'route-status error';
+      statusEl.textContent = (err && err.message) ? err.message : '路线规划失败';
+      if (err && /定位/.test(err.message || '')) {
+        // 定位失败时让用户手选起点
+        openSearch('origin');
+      }
+    }).then(function () { btn.disabled = false; });
+  }
+
+  function renderRouteCards() {
+    var box = $('routeResults');
+    if (!state.routes.length) { box.innerHTML = ''; return; }
+    var lvLabel = { high: '高风险', normal: '一般', trial: '存疑' };
+    var lvColor = { high: 'var(--red)', normal: 'var(--blue)', trial: 'var(--gray)' };
+    box.innerHTML = state.routes.map(function (r, i) {
+      var s = r.summary;
+      var expanded = state.expandedIdx === i;
+      var hitsHtml = '';
+      if (expanded) {
+        if (!r.hits.length) {
+          hitsHtml = '<div class="hit-list"><div class="empty-tip">此路线未匹配到摄像头（仅供参考，请以现场标志为准）</div></div>';
+        } else {
+          hitsHtml = '<div class="hit-list">' + r.hits.map(function (h) {
+            return '<div class="hit-item" data-cam="' + esc(h.cam.id) + '">' +
+              '<span class="hit-dot ' + h.level + '"></span>' +
+              '<div class="hit-main"><div class="hit-name">' + esc(h.cam.name) + '</div>' +
+              '<div class="hit-sub">沿线 ' + (h.along >= 1000 ? (h.along / 1000).toFixed(1) + ' km' : Math.round(h.along) + ' m') +
+              ' 处 · ' + esc(h.reason) + ' · 距路线约 ' + Math.round(h.dist) + ' m</div></div>' +
+              '<span class="hit-lv ' + h.level + '">' + lvLabel[h.level] + '</span></div>';
+          }).join('') + '</div>';
+        }
+      }
+      return '<div class="route-card' + (i === state.activeRouteIdx ? ' active' : '') + '" data-idx="' + i + '">' +
+        '<div class="route-card-head"><span class="route-name">方案 ' + (i + 1) + '</span>' +
+        '<span class="route-time">' + fmtTime(r.time) + '</span>' +
+        '<span class="route-dist">' + G.formatDistance(r.dist) + (r.tolls ? ' · 过路费 ' + r.tolls + ' 元' : '') + '</span></div>' +
+        '<div class="risk-chips">' +
+        '<span class="rc high' + (s.high ? '' : ' zero') + '">高风险 ' + s.high + '</span>' +
+        '<span class="rc normal' + (s.normal ? '' : ' zero') + '">一般 ' + s.normal + '</span>' +
+        '<span class="rc trial' + (s.trial ? '' : ' zero') + '">存疑 ' + s.trial + '</span>' +
+        '<span class="rc-total">共 ' + s.total + ' 处</span></div>' +
+        '<div class="route-card-actions">' +
+        '<button class="link-btn" data-act="toggle-hits" data-idx="' + i + '">' + (expanded ? '收起风险点' : '查看风险点（' + s.total + '）') + '</button>' +
+        '<button class="btn tiny primary" data-act="nav" data-idx="' + i + '">高德导航</button>' +
+        '</div>' + hitsHtml + '</div>';
+    }).join('');
+  }
+
+  function selectRoute(i) {
+    if (!state.routes[i]) return;
+    state.activeRouteIdx = i;
+    renderRouteCards();
+    drawRoute();
+  }
+
+  function clearOverlays() {
+    if (!state.map) return;
+    state.overlays.forEach(function (o) { try { state.map.remove(o); } catch (e) {} });
+    state.overlays = [];
+  }
+
+  function drawRoute() {
+    if (!state.map || !window.AMap) return;
+    var r = state.routes[state.activeRouteIdx];
+    if (!r) return;
+    clearOverlays();
+    var path = r.geo.points.map(function (p) { return [p.lng, p.lat]; });
+    var line = new AMap.Polyline({
+      path: path,
+      strokeColor: '#1677ff',
+      strokeWeight: 6,
+      strokeOpacity: 0.85,
+      outlineColor: '#ffffff',
+      outlineWeight: 2,
+      lineJoin: 'round',
+      lineCap: 'round',
+      zIndex: 50
+    });
+    state.map.add(line);
+    state.overlays.push(line);
+
+    var colorOf = { high: '#e5484d', normal: '#1677ff', trial: '#8a94a6' };
+    r.hits.forEach(function (h) {
+      var cm = new AMap.CircleMarker({
+        center: [h.cam.lng, h.cam.lat],
+        radius: h.level === 'high' ? 7 : 5.5,
+        strokeColor: '#fff',
+        strokeWeight: 2,
+        fillColor: colorOf[h.level] || '#1677ff',
+        fillOpacity: 1,
+        zIndex: 60,
+        cursor: 'pointer'
+      });
+      cm.on('click', function () { openCamera(h.cam.id); });
+      state.map.add(cm);
+      state.overlays.push(cm);
+    });
+
+    try { fitRouteView(r.geo); } catch (e) { state.fitError = (e && e.message) || String(e); }
+  }
+
+  /** 自己算视野：把整条路线放进弹层上方可见区域（避免 setFitView 把海量点一起算进去） */
+  function fitRouteView(geo) {
+    if (!state.map || !geo || !geo.bbox) return;
+    var map = state.map;
+    var size = map.getSize();
+    var W = size.width, H = size.height;
+    var sheet = $('sheetRoute');
+    var sheetTop = (sheet && sheet.classList.contains('open')) ? sheet.getBoundingClientRect().top : H;
+    var topPad = 116;
+    var bottomPad = 14;
+    var visibleBottom = Math.max(topPad + 130, Math.min(H, sheetTop) - bottomPad);
+    var usableW = Math.max(160, W - 64);
+    var usableH = Math.max(120, visibleBottom - topPad);
+    var minLng = geo.bbox.minLng, maxLng = geo.bbox.maxLng, minLat = geo.bbox.minLat, maxLat = geo.bbox.maxLat;
+    var lat0 = (minLat + maxLat) / 2;
+    var cosLat = Math.cos(lat0 * Math.PI / 180);
+    var widthM = Math.max(300, (maxLng - minLng) * 111319.49 * cosLat);
+    var heightM = Math.max(300, (maxLat - minLat) * 111319.49);
+    var zoomW = Math.log2(156543.03392 * cosLat * usableW / widthM);
+    var zoomH = Math.log2(156543.03392 * cosLat * usableH / heightM);
+    var zoom = Math.max(10, Math.min(16.5, Math.min(zoomW, zoomH)));
+    var centerY = (topPad + visibleBottom) / 2;
+    var mpp = 156543.03392 * cosLat / Math.pow(2, zoom);
+    var offsetPx = (H / 2) - centerY;
+    var centerLat = lat0 - offsetPx * mpp / 111319.49;
+    var centerLng = (minLng + maxLng) / 2;
+    state.lastFit = { zoom: zoom, center: [centerLng, centerLat], sheetTop: sheetTop, usableW: usableW, usableH: usableH, widthM: widthM, heightM: heightM };
+    map.setZoomAndCenter(zoom, [centerLng, centerLat], true);
+  }
+
+  function reanalyzeRoutes() {
+    if (!state.routes.length) return;
+    var opts = routeOptions();
+    state.routes.forEach(function (r) {
+      var a = G.matchRoute(r.geo, state.cameras, opts);
+      r.hits = a.hits;
+      r.summary = a.summary;
+    });
+    renderRouteCards();
+    if (state.map) drawRoute();
+  }
+
+  function openAmapNav(origin, dest) {
+    if (!dest) return;
+    var url = 'https://uri.amap.com/navigation?';
+    var parts = [];
+    if (origin && origin !== 'my') {
+      parts.push('from=' + origin.lng.toFixed(6) + ',' + origin.lat.toFixed(6) + ',' + encodeURIComponent(origin.name || '起点'));
+    }
+    parts.push('to=' + dest.lng.toFixed(6) + ',' + dest.lat.toFixed(6) + ',' + encodeURIComponent(dest.name || '终点'));
+    parts.push('mode=car');
+    parts.push('policy=1');
+    parts.push('src=chejinjing');
+    parts.push('coordinate=gaode');
+    parts.push('callnative=1');
+    url += parts.join('&');
+    window.open(url, '_blank');
+  }
+
+  // ---------------- 历史 / 常用地点 ----------------
+  function saveHistory(origin, dest, routes) {
+    try {
+      var first = routes[0];
+      var rec = {
+        id: uid(),
+        at: Date.now(),
+        origin: origin && origin.name !== '我的位置' ? { name: origin.name, lng: origin.lng, lat: origin.lat } : null,
+        dest: { name: dest.name, lng: dest.lng, lat: dest.lat },
+        summary: { high: first.summary.high, normal: first.summary.normal, trial: first.summary.trial, total: first.summary.total },
+        distance: first.dist,
+        time: first.time
+      };
+      // 去重：最近一条起终点相同则替换
+      if (state.history.length) {
+        var h = state.history[0];
+        var sameD = h.dest && Math.abs(h.dest.lng - rec.dest.lng) < 1e-5 && Math.abs(h.dest.lat - rec.dest.lat) < 1e-5;
+        var sameO = (!h.origin && !rec.origin) || (h.origin && rec.origin && Math.abs(h.origin.lng - rec.origin.lng) < 1e-5 && Math.abs(h.origin.lat - rec.origin.lat) < 1e-5);
+        if (sameD && sameO) state.history.shift();
+      }
+      state.history.unshift(rec);
+      if (state.history.length > 30) state.history.length = 30;
+      saveJSON(KEYS.history, state.history);
+    } catch (e) {}
+  }
+
+  function addPlace(loc) {
+    state.places.unshift({ id: uid(), name: loc.name, address: loc.address || '', lng: loc.lng, lat: loc.lat });
+    if (state.places.length > 20) state.places.length = 20;
+    saveJSON(KEYS.places, state.places);
+    toast('已收藏常用地点：' + loc.name);
+  }
+
+  function renderMine() {
+    var body = $('mineBody');
+    if (!body) return;
+    var html = '';
+
+    // 历史路线
+    html += '<div class="mine-section"><div class="sec-head"><h3>历史路线</h3>' +
+      (state.history.length ? '<button class="link-btn danger" data-action="clear-history" type="button">清空</button>' : '') + '</div>';
+    if (!state.history.length) {
+      html += '<div class="empty-tip">还没有规划记录，去“路线”里规划一条吧。</div>';
+    } else {
+      html += state.history.map(function (h) {
+        var title = (h.origin ? h.origin.name : '我的位置') + ' → ' + h.dest.name;
+        return '<div class="list-item"><div class="li-main"><div class="li-title">' + esc(title) + '</div>' +
+          '<div class="li-sub">' + fmtDate(h.at) + ' · ' + fmtTime(h.time) + ' · ' + G.formatDistance(h.distance) +
+          ' · 风险 高' + h.summary.high + '/一般' + h.summary.normal + '/存疑' + h.summary.trial + '</div></div>' +
+          '<div class="li-actions"><button class="li-btn" data-action="hist-plan" data-id="' + h.id + '" type="button">重排</button>' +
+          '<button class="li-btn danger" data-action="hist-del" data-id="' + h.id + '" type="button">删除</button></div></div>';
+      }).join('');
+    }
+    html += '</div>';
+
+    // 常用地点
+    html += '<div class="mine-section"><div class="sec-head"><h3>常用地点</h3>' +
+      '<button class="link-btn" data-action="add-place" type="button">＋ 添加</button></div>';
+    if (!state.places.length) {
+      html += '<div class="empty-tip">还没有收藏地点。添加后可以一键设为起点或终点。</div>';
+    } else {
+      html += state.places.map(function (p) {
+        return '<div class="list-item"><div class="li-main"><div class="li-title">' + esc(p.name) + '</div>' +
+          (p.address ? '<div class="li-sub">' + esc(p.address) + '</div>' : '') + '</div>' +
+          '<div class="li-actions"><button class="li-btn" data-action="place-origin" data-id="' + p.id + '" type="button">起点</button>' +
+          '<button class="li-btn" data-action="place-dest" data-id="' + p.id + '" type="button">终点</button>' +
+          '<button class="li-btn danger" data-action="place-del" data-id="' + p.id + '" type="button">删</button></div></div>';
+      }).join('');
+    }
+    html += '</div>';
+
+    // 数据与设置
+    html += '<div class="mine-section"><div class="sec-head"><h3>数据与设置</h3></div>' +
+      '<div class="data-box"><div>数据版本：<b>' + esc(state.version || '-') + '</b> · 共 <b>' + state.cameras.length + '</b> 条</div>' +
+      '<div>更新时间：' + esc(state.updatedAt || '-') + '</div>' +
+      '<div>本机标记：' + Object.keys(state.feedback).length + ' 条 · 历史路线：' + state.history.length + ' 条 · 常用地点：' + state.places.length + ' 个</div>' +
+      '<div class="data-actions"><button class="btn tiny primary" data-action="check-update" type="button">检查摄像头数据更新</button>' +
+      '<button class="btn tiny ghost" data-action="clear-local" type="button">清空本机标记/历史</button></div></div>' +
+      '<div class="about-box">这是个人自用工具：无账号、无会员、无广告，数据只保存在本机浏览器。摄像头数据由样本 APK 的离线数据清洗而来，可能存在过期或误差，仅作出行参考；请以现场交通标志和交管部门规定为准，办进京证请使用官方渠道。<br>' +
+      '源码仓库：<a href="' + esc(CFG.repoUrl || '#') + '" target="_blank" rel="noopener">' + esc((CFG.repoUrl || '').replace(/^https?:\/\//, '')) + '</a></div>' +
+      '</div>';
+
+    body.innerHTML = html;
+  }
+
+  // ---------------- 事件绑定 ----------------
+  function bindEvents() {
+    // 顶部
+    $('searchBtn').addEventListener('click', function () { hidePlaceCard(); openSearch('view'); });
+    $('locateBtn').addEventListener('click', locateMe);
+
+    // 筛选
+    $('filterChips').addEventListener('click', function (e) {
+      var chip = e.target.closest ? e.target.closest('.chip') : null;
+      if (!chip) return;
+      state.filterMode = chip.dataset.mode || 'all';
+      Array.prototype.forEach.call(document.querySelectorAll('#filterChips .chip'), function (c) { c.classList.toggle('active', c === chip); });
+      applyFilters();
+    });
+
+    // 关闭按钮
+    document.addEventListener('click', function (e) {
+      var btn = e.target.closest ? e.target.closest('[data-close]') : null;
+      if (btn) closeSheet(btn.dataset.close);
+    });
+
+    // 地点卡片按钮
+    $('placeAsOrigin').addEventListener('click', function () {
+      if (!state.viewPlace) return;
+      state.origin = state.viewPlace; hidePlaceCard(); renderRouteInputs(); openSheet('sheetRoute');
+    });
+    $('placeAsDest').addEventListener('click', function () {
+      if (!state.viewPlace) return;
+      state.dest = state.viewPlace; hidePlaceCard(); renderRouteInputs(); openSheet('sheetRoute');
+    });
+
+    // 底部导航
+    $('dockMap').addEventListener('click', function () { closeAllSheets(); hidePlaceCard(); setDockActive('dockMap'); });
+    $('dockRoute').addEventListener('click', function () { setDockActive('dockRoute'); hidePlaceCard(); renderRouteInputs(); openSheet('sheetRoute'); });
+    $('dockMine').addEventListener('click', function () { setDockActive('dockMine'); hidePlaceCard(); renderMine(); openSheet('sheetMine'); });
+
+    // 摄像头详情
+    $('camFeedback').addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-fb]') : null;
+      if (b) setFeedback(b.dataset.fb);
+    });
+    $('camToDest').addEventListener('click', function () {
+      var c = state.selectedCamera; if (!c) return;
+      state.dest = { name: c.name, lng: c.lng, lat: c.lat, address: '' };
+      closeAllSheets(); setDockActive('dockRoute'); renderRouteInputs(); openSheet('sheetRoute');
+    });
+    $('camToOrigin').addEventListener('click', function () {
+      var c = state.selectedCamera; if (!c) return;
+      state.origin = { name: c.name, lng: c.lng, lat: c.lat, address: '' };
+      closeAllSheets(); setDockActive('dockRoute'); renderRouteInputs(); openSheet('sheetRoute');
+    });
+    $('camToNav').addEventListener('click', function () {
+      var c = state.selectedCamera; if (!c) return;
+      openAmapNav('my', { name: c.name, lng: c.lng, lat: c.lat });
+    });
+
+    // 路线面板
+    $('originField').addEventListener('click', function () { openSearch('origin'); });
+    $('destField').addEventListener('click', function () { openSearch('dest'); });
+    $('swapBtn').addEventListener('click', function () {
+      if (!state.dest) { toast('请先选择终点'); return; }
+      var o = state.origin, d = state.dest;
+      state.origin = d;
+      state.dest = o;
+      renderRouteInputs();
+    });
+    $('optPermit').addEventListener('change', function (e) {
+      state.settings.permitValid = !!e.target.checked;
+      saveJSON(KEYS.settings, state.settings);
+      reanalyzeRoutes();
+    });
+    $('optIgnoreOuter').addEventListener('change', function (e) {
+      state.settings.ignoreOuter = !!e.target.checked;
+      saveJSON(KEYS.settings, state.settings);
+      reanalyzeRoutes();
+    });
+    $('planBtn').addEventListener('click', planRoutes);
+    $('routeResults').addEventListener('click', function (e) {
+      var t = e.target;
+      var actBtn = t.closest ? t.closest('[data-act]') : null;
+      if (actBtn) {
+        var idx = parseInt(actBtn.dataset.idx, 10) || 0;
+        if (actBtn.dataset.act === 'toggle-hits') {
+          state.expandedIdx = state.expandedIdx === idx ? -1 : idx;
+          renderRouteCards();
+        } else if (actBtn.dataset.act === 'nav') {
+          var o = state.origin ? state.origin : (state.lastPlan && state.lastPlan.origin ? state.lastPlan.origin : 'my');
+          openAmapNav(state.origin ? state.origin : 'my', state.dest);
+        }
+        return;
+      }
+      var hit = t.closest ? t.closest('[data-cam]') : null;
+      if (hit) { openCamera(hit.dataset.cam); return; }
+      var card = t.closest ? t.closest('.route-card') : null;
+      if (card) {
+        var i = parseInt(card.dataset.idx, 10) || 0;
+        if (i !== state.activeRouteIdx) selectRoute(i);
+      }
+    });
+
+    // 我的
+    $('mineBody').addEventListener('click', function (e) {
+      var btn = e.target.closest ? e.target.closest('[data-action]') : null;
+      if (!btn) return;
+      var act = btn.dataset.action, id = btn.dataset.id;
+      if (act === 'clear-history') {
+        if (!confirm('确定清空全部历史路线？')) return;
+        state.history = []; saveJSON(KEYS.history, state.history); renderMine();
+      } else if (act === 'hist-plan') {
+        var h = state.history.filter(function (x) { return x.id === id; })[0];
+        if (!h) return;
+        state.origin = h.origin ? { name: h.origin.name, lng: h.origin.lng, lat: h.origin.lat } : null;
+        state.dest = { name: h.dest.name, lng: h.dest.lng, lat: h.dest.lat };
+        closeAllSheets(); setDockActive('dockRoute'); renderRouteInputs(); openSheet('sheetRoute'); planRoutes();
+      } else if (act === 'hist-del') {
+        state.history = state.history.filter(function (x) { return x.id !== id; });
+        saveJSON(KEYS.history, state.history); renderMine();
+      } else if (act === 'add-place') {
+        closeAllSheets(); openSearch('favorite');
+      } else if (act === 'place-origin' || act === 'place-dest') {
+        var p = state.places.filter(function (x) { return x.id === id; })[0];
+        if (!p) return;
+        var loc = { name: p.name, lng: p.lng, lat: p.lat, address: p.address || '' };
+        if (act === 'place-origin') state.origin = loc; else state.dest = loc;
+        closeAllSheets(); setDockActive('dockRoute'); renderRouteInputs(); openSheet('sheetRoute');
+      } else if (act === 'place-del') {
+        state.places = state.places.filter(function (x) { return x.id !== id; });
+        saveJSON(KEYS.places, state.places); renderMine();
+      } else if (act === 'check-update') {
+        btn.disabled = true; btn.textContent = '检查中…';
+        checkUpdate(true).then(function () { btn.disabled = false; btn.textContent = '检查摄像头数据更新'; });
+      } else if (act === 'clear-local') {
+        if (!confirm('确定清空本机标记、历史路线和常用地点？摄像头数据不受影响。')) return;
+        state.feedback = {}; state.history = []; state.places = [];
+        saveJSON(KEYS.feedback, state.feedback); saveJSON(KEYS.history, state.history); saveJSON(KEYS.places, state.places);
+        if (state.routes.length) reanalyzeRoutes();
+        renderMine();
+      }
+    });
+
+    // 搜索
+    $('searchBack').addEventListener('click', function () { closeSheet('sheetSearch'); });
+    $('searchClear').addEventListener('click', function () { $('searchInput').value = ''; $('searchInput').focus(); doSearch(''); });
+    $('searchInput').addEventListener('input', function (e) {
+      clearTimeout(state.search.timer);
+      var kw = e.target.value;
+      state.search.timer = setTimeout(function () { doSearch(kw); }, 380);
+    });
+    $('searchInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); clearTimeout(state.search.timer); doSearch(e.target.value); e.target.blur(); }
+    });
+    $('searchResults').addEventListener('click', function (e) {
+      var item = e.target.closest ? e.target.closest('.poi-item') : null;
+      if (!item) return;
+      var idx = parseInt(item.dataset.idx, 10);
+      var loc = state.search.results[idx];
+      if (loc) chooseLocation(loc);
+    });
+    $('pickOnMap').addEventListener('click', function () {
+      var mode = state.search.mode || 'dest';
+      state.pickMode = mode;
+      closeSheet('sheetSearch');
+      toast('请在地图上点击要选择的位置');
+    });
+  }
+
+  function setDockActive(id) {
+    Array.prototype.forEach.call(document.querySelectorAll('.dock-btn'), function (b) { b.classList.toggle('active', b.id === id); });
+  }
+
+  // ---------------- 调试/测试入口（不影响使用） ----------------
+  window.__CJJ__ = {
+    state: state,
+    openCamera: openCamera,
+    chooseLocation: chooseLocation,
+    planRoutes: planRoutes,
+    reanalyzeRoutes: reanalyzeRoutes,
+    checkUpdate: checkUpdate,
+    toast: toast
+  };
+
+  // ---------------- Service Worker ----------------
+  function registerSW() {
+    if (!('serviceWorker' in navigator)) return;
+    if (!/^https?:/.test(location.protocol)) return;
+    navigator.serviceWorker.register('./sw.js').catch(function () { /* 忽略注册失败（如 file:// 或隐私模式） */ });
+  }
+})();
