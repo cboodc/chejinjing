@@ -223,6 +223,38 @@
     return { hits: hits, summary: summary };
   }
 
+  /** 以给定方位角（0=北，90=东）偏移一段距离（米），返回 {lng,lat} */
+  function offsetLngLat(lng, lat, bearingDeg, distM) {
+    var dLat = distM * Math.cos(rad(bearingDeg)) / M_PER_DEG_LAT;
+    var dLng = distM * Math.sin(rad(bearingDeg)) / (M_PER_DEG_LAT * Math.cos(rad(lat)));
+    return { lng: lng + dLng, lat: lat + dLat };
+  }
+
+  /** 在路线上按里程比例 f（0~1）取点，并给出该处行进方向方位角 */
+  function pointAtFraction(route, f) {
+    var pts = (route && route.points) || [], cum = (route && route.cum) || [];
+    if (pts.length < 2) return null;
+    var total = cum[cum.length - 1] || 0;
+    var target = Math.max(0, Math.min(total, total * f));
+    for (var i = 0; i < pts.length - 1; i++) {
+      if (cum[i + 1] >= target) {
+        var len = Math.max(1e-6, cum[i + 1] - cum[i]);
+        var t = (target - cum[i]) / len;
+        var a = pts[i], b = pts[i + 1];
+        return {
+          lng: a.lng + (b.lng - a.lng) * t,
+          lat: a.lat + (b.lat - a.lat) * t,
+          bearing: bearing(a.lng, a.lat, b.lng, b.lat)
+        };
+      }
+    }
+    var n = pts.length;
+    return {
+      lng: pts[n - 1].lng, lat: pts[n - 1].lat,
+      bearing: bearing(pts[n - 2].lng, pts[n - 2].lat, pts[n - 1].lng, pts[n - 1].lat)
+    };
+  }
+
   function formatDistance(m) {
     if (m == null || !isFinite(m)) return '';
     if (m < 1000) return Math.round(m) + ' 米';
@@ -260,6 +292,8 @@
     routeFromSteps: routeFromSteps,
     classify: classify,
     matchRoute: matchRoute,
+    offsetLngLat: offsetLngLat,
+    pointAtFraction: pointAtFraction,
     formatDistance: formatDistance,
     bearingName: bearingName,
     dirsLabel: dirsLabel,

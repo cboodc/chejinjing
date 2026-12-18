@@ -68,4 +68,19 @@ assert.strictEqual(G.dirsLabel([0]), '南→北');
 assert.strictEqual(G.dirsLabel([270]), '东→西');
 assert.strictEqual(G.dirsLabel([]), '方向未知');
 
+// 9. 绕行辅助：偏移点与按比例取点
+let off = G.offsetLngLat(116.40, 39.90, 90, 1000);
+approx(off.lat, 39.90, 1e-6, 'east offset keeps latitude');
+approx(G.haversine(116.40, 39.90, off.lng, off.lat), 1000, 2, 'east offset distance ~1000m');
+off = G.offsetLngLat(116.40, 39.90, 0, 1000);
+approx(off.lng, 116.40, 1e-6, 'north offset keeps longitude');
+approx(off.lat - 39.90, 1000 / 111319.49, 1e-5, 'north offset ~1000m');
+
+const mid = G.pointAtFraction(route, 0.5);
+approx(mid.lng, 116.41, 0.0002, 'mid point lng');
+approx(mid.lat, 39.90, 1e-6, 'mid point lat');
+approx(mid.bearing, 90, 0.5, 'mid point bearing');
+approx(G.pointAtFraction(route, 0).lng, 116.40, 1e-6, 'start point');
+approx(G.pointAtFraction(route, 1).lng, 116.42, 1e-6, 'end point');
+
 console.log('all geo tests passed');

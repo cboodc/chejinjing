@@ -1,5 +1,5 @@
 /* Service Worker：应用壳缓存优先 + 摄像头数据网络优先（失败回退缓存） */
-var CACHE = 'chejinjing-shell-v2';
+var CACHE = 'chejinjing-shell-v3';
 var DATA_CACHE = 'chejinjing-data-v1';
 var SHELL = [
   './',

@@ -54,7 +54,7 @@
     feedback: loadJSON(KEYS.feedback, {}),
     history: loadJSON(KEYS.history, []),
     places: loadJSON(KEYS.places, []),
-    settings: Object.assign({ permitValid: false, ignoreOuter: false }, loadJSON(KEYS.settings, {})),
+    settings: Object.assign({ permitValid: false, ignoreOuter: false, avoid: true }, loadJSON(KEYS.settings, {})),
     selectedCamera: null,
     viewPlace: null,
     origin: null,        // null 表示“我的位置”
@@ -580,6 +580,132 @@
     else { df.textContent = '选择终点'; df.classList.add('placeholder'); }
     $('optPermit').checked = !!state.settings.permitValid;
     $('optIgnoreOuter').checked = !!state.settings.ignoreOuter;
+    $('optAvoid').checked = state.settings.avoid !== false;
+  }
+
+  /** 调一次高德驾车规划（可带途经点），返回原始 route 或 null */
+  function searchDriving(origin, dest, waypoints) {
+    var AMap = window.AMap;
+    return new Promise(function (resolve) {
+      var d;
+      try {
+        var policy = (AMap.DrivingPolicy && AMap.DrivingPolicy.LEAST_TIME != null) ? AMap.DrivingPolicy.LEAST_TIME : 0;
+        d = new AMap.Driving({ policy: policy, hideMarkers: true });
+      } catch (e) { resolve(null); return; }
+      var cb = function (status, result) {
+        if (status === 'complete' && result && result.routes && result.routes.length) resolve(result.routes[0]);
+        else resolve(null);
+      };
+      try {
+        if (waypoints && waypoints.length) {
+          d.search([origin.lng, origin.lat], [dest.lng, dest.lat], {
+            waypoints: waypoints.map(function (p) { return [p.lng, p.lat]; })
+          }, cb);
+        } else {
+          d.search([origin.lng, origin.lat], [dest.lng, dest.lat], cb);
+        }
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  /** 把高德原始 route 包装成程序内路线对象（含沿线风险匹配） */
+  function makeRoute(raw, waypoints, tag) {
+    if (!raw || !raw.steps || !raw.steps.length) return null;
+    var geo = G.routeFromSteps(raw.steps);
+    if (geo.points.length < 2) return null;
+    var analysis = G.matchRoute(geo, state.cameras, routeOptions());
+    return {
+      dist: raw.distance,
+      time: raw.time,
+      tolls: raw.tolls,
+      strategy: raw.strategy,
+      geo: geo,
+      hits: analysis.hits,
+      summary: analysis.summary,
+      waypoints: waypoints || [],
+      tag: tag || 'direct'
+    };
+  }
+
+  function planDirect(origin, dest) {
+    return searchDriving(origin, dest, []).then(function (raw) {
+      var r = makeRoute(raw, [], 'direct');
+      if (!r) throw new Error('路线规划失败，请检查起终点或稍后重试');
+      return r;
+    });
+  }
+
+  function routeBetter(a, b) {
+    if (a.summary.score !== b.summary.score) return a.summary.score < b.summary.score;
+    if (a.summary.high !== b.summary.high) return a.summary.high < b.summary.high;
+    return a.time < b.time;
+  }
+
+  /**
+   * 避开摄像头：以直达路线为基准，在路线上取若干位置向道路两侧偏移生成“绕行途经点”，
+   * 让高德按途经点重新规划，比较沿线风险，保留风险更低且绕行代价可接受的一条。
+   */
+  function planAvoiding(origin, dest, onProgress) {
+    return planDirect(origin, dest).then(function (base) {
+      if (base.summary.score === 0) return { routes: [base], tried: 0, improved: false, base: base };
+      var maxExtraDist = Math.max(4000, base.dist * 0.35);
+      var maxExtraTime = Math.max(900, base.time * 0.4);
+      var d1 = Math.max(600, Math.min(1800, base.geo.total * 0.075));
+      var jobs = [];
+      [0.2, 0.35, 0.5, 0.65, 0.8].forEach(function (f) {
+        jobs.push({ f: f, side: 1, dist: d1 });
+        jobs.push({ f: f, side: -1, dist: d1 });
+      });
+
+      function runProbes(jobList, best) {
+        var done = 0;
+        var idx = 0;
+        function worker() {
+          if (idx >= jobList.length) return Promise.resolve();
+          var job = jobList[idx++];
+          var p = G.pointAtFraction(base.geo, job.f);
+          if (!p) return worker();
+          var w = G.offsetLngLat(p.lng, p.lat, p.bearing + job.side * 90, job.dist);
+          var seq = done + 1;
+          onProgress && onProgress('正在尝试绕行方案（第 ' + seq + ' / ' + jobList.length + ' 个方向）…');
+          return searchDriving(origin, dest, [w]).then(function (raw) {
+            done++;
+            var c = makeRoute(raw, [{ lng: w.lng, lat: w.lat, name: '绕行点' }], 'avoid');
+            if (c && (c.dist - base.dist) <= maxExtraDist && (c.time - base.time) <= maxExtraTime &&
+                (best ? routeBetter(c, best) : routeBetter(c, base))) {
+              best = c;
+            }
+            return worker();
+          });
+        }
+        // 同时跑 3 个探测，控制次数也加快速度
+        var workers = [];
+        for (var k = 0; k < 3; k++) workers.push(worker());
+        return Promise.all(workers).then(function () {
+          return { best: best, tried: jobList.length };
+        });
+      }
+
+      var initialBest = null;
+      // 初筛：小偏移探 6 个方向；若没找到更优，再试 2 倍偏移的 4 个方向
+      return runProbes(jobs, initialBest).then(function (out) {
+        if (out.best) return { best: out.best, tried: out.tried };
+        var d2 = Math.min(3600, d1 * 2);
+        var more = [
+          { f: 0.35, side: 1, dist: d2 }, { f: 0.35, side: -1, dist: d2 },
+          { f: 0.65, side: 1, dist: d2 }, { f: 0.65, side: -1, dist: d2 }
+        ];
+        return runProbes(more, null).then(function (o2) {
+          return { best: o2.best, tried: out.tried + o2.tried };
+        });
+      }).then(function (out) {
+        if (out.best) {
+          out.best.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
+          return { routes: [out.best, base], tried: out.tried, improved: true, base: base };
+        }
+        return { routes: [base], tried: out.tried, improved: false, base: base };
+      });
+    });
   }
 
   function planRoutes() {
@@ -594,49 +720,37 @@
     $('routeResults').innerHTML = '';
     btn.disabled = true;
 
+    var avoid = state.settings.avoid !== false;
     var originPromise = state.origin ? Promise.resolve(state.origin) : getMyLocation(false);
     originPromise.then(function (origin) {
-      statusEl.textContent = '正在规划路线…';
-      return new Promise(function (resolve, reject) {
-        var driving;
-        try {
-          var policy = (AMap.DrivingPolicy && AMap.DrivingPolicy.LEAST_TIME != null) ? AMap.DrivingPolicy.LEAST_TIME : 0;
-          driving = new AMap.Driving({ policy: policy, hideMarkers: true });
-        } catch (e) { reject(e); return; }
-        driving.search([origin.lng, origin.lat], [state.dest.lng, state.dest.lat], function (status, result) {
-          if (status === 'complete' && result && result.routes && result.routes.length) resolve({ origin: origin, result: result });
-          else reject(new Error('路线规划失败：' + ((result && result.info) ? result.info : status)));
-        });
-      });
+      statusEl.textContent = avoid ? '正在规划路线并尝试避开摄像头…' : '正在规划路线…';
+      var p = avoid
+        ? planAvoiding(origin, state.dest, function (msg) { statusEl.textContent = msg; })
+        : planDirect(origin, state.dest).then(function (base) { return { routes: [base], tried: 0, improved: false, base: base }; });
+      return p.then(function (out) { out.origin = origin; return out; });
     }).then(function (out) {
-      var origin = out.origin, result = out.result;
-      var routes = [];
-      var maxN = Math.min(result.routes.length, 3);
-      for (var i = 0; i < maxN; i++) {
-        var r = result.routes[i];
-        if (!r || !r.steps || !r.steps.length) continue;
-        var geo = G.routeFromSteps(r.steps);
-        if (geo.points.length < 2) continue;
-        var analysis = G.matchRoute(geo, state.cameras, routeOptions());
-        routes.push({
-          idx: routes.length,
-          dist: r.distance,
-          time: r.time,
-          tolls: r.tolls,
-          strategy: r.strategy,
-          geo: geo,
-          hits: analysis.hits,
-          summary: analysis.summary
-        });
-      }
+      var origin = out.origin;
+      var routes = out.routes;
+      routes.forEach(function (r, i) { r.idx = i; });
       if (!routes.length) throw new Error('没有可用的路线方案');
       state.routes = routes;
       state.activeRouteIdx = 0;
       state.expandedIdx = -1;
       state.lastPlan = { origin: origin, dest: state.dest };
-      statusEl.textContent = routes.length > 1
-        ? '共 ' + routes.length + ' 条方案，默认选中第 1 条；点击卡片可切换。'
-        : '已规划推荐路线，地图上标出了沿线风险点。';
+      if (out.improved && out.routes.length > 1) {
+        var best = out.routes[0], base = out.routes[1];
+        var gain = base.summary.high !== best.summary.high
+          ? '高风险 ' + base.summary.high + ' → ' + best.summary.high
+          : '风险分 ' + base.summary.score + ' → ' + best.summary.score;
+        statusEl.textContent = '已找到风险更低的绕行方案：' + gain +
+          '（多 ' + G.formatDistance(best.dist - base.dist) + ' / ' + fmtTime(best.time - base.time) + '），下方可切换直达方案对比。';
+      } else if (avoid && out.tried) {
+        statusEl.textContent = '已尝试 ' + out.tried + ' 个绕行方向，未找到比直达更低风险的路线，已显示直达方案。';
+      } else if (out.base && out.base.summary.score === 0) {
+        statusEl.textContent = '此路线未匹配到摄像头（仅供参考），已显示直达方案。';
+      } else {
+        statusEl.textContent = '已规划推荐路线，地图上标出了沿线风险点。';
+      }
       saveHistory(origin, state.dest, routes);
       renderRouteCards();
       selectRoute(0);
@@ -673,10 +787,22 @@
           }).join('') + '</div>';
         }
       }
+      var tagHtml = r.tag === 'avoid'
+        ? '<span class="route-tag avoid">绕行方案</span>'
+        : (state.routes.length > 1 ? '<span class="route-tag">直达方案</span>' : '');
+      var compareHtml = '';
+      if (r.tag === 'avoid' && r.vsBase) {
+        var cmp = r.vsBase.high !== s.high
+          ? '高风险 ' + r.vsBase.high + ' → ' + s.high
+          : (r.vsBase.score !== s.score ? '风险分 ' + r.vsBase.score + ' → ' + s.score : '高风险 ' + s.high + '（数量未变）');
+        compareHtml = '<div class="route-compare">对比直达：' + cmp +
+          '，多 ' + G.formatDistance(r.dist - r.vsBase.dist) + ' / ' + fmtTime(r.time - r.vsBase.time) + '</div>';
+      }
       return '<div class="route-card' + (i === state.activeRouteIdx ? ' active' : '') + '" data-idx="' + i + '">' +
-        '<div class="route-card-head"><span class="route-name">方案 ' + (i + 1) + '</span>' +
+        '<div class="route-card-head"><span class="route-name">方案 ' + (i + 1) + '</span>' + tagHtml +
         '<span class="route-time">' + fmtTime(r.time) + '</span>' +
         '<span class="route-dist">' + G.formatDistance(r.dist) + (r.tolls ? ' · 过路费 ' + r.tolls + ' 元' : '') + '</span></div>' +
+        compareHtml +
         '<div class="risk-chips">' +
         '<span class="rc high' + (s.high ? '' : ' zero') + '">高风险 ' + s.high + '</span>' +
         '<span class="rc normal' + (s.normal ? '' : ' zero') + '">一般 ' + s.normal + '</span>' +
@@ -721,6 +847,22 @@
     });
     state.map.add(line);
     state.overlays.push(line);
+
+    // 绕行途经点标记
+    (r.waypoints || []).forEach(function (w) {
+      var wm = new AMap.CircleMarker({
+        center: [w.lng, w.lat],
+        radius: 5,
+        strokeColor: '#ffffff',
+        strokeWeight: 2,
+        fillColor: '#7c3aed',
+        fillOpacity: 1,
+        zIndex: 61,
+        cursor: 'default'
+      });
+      state.map.add(wm);
+      state.overlays.push(wm);
+    });
 
     var colorOf = { high: '#e5484d', normal: '#1677ff', trial: '#8a94a6' };
     r.hits.forEach(function (h) {
@@ -780,11 +922,17 @@
       r.hits = a.hits;
       r.summary = a.summary;
     });
+    var base = state.routes.filter(function (r) { return r.tag === 'direct'; })[0];
+    if (base) {
+      state.routes.forEach(function (r) {
+        if (r.tag === 'avoid') r.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
+      });
+    }
     renderRouteCards();
     if (state.map) drawRoute();
   }
 
-  function openAmapNav(origin, dest) {
+  function openAmapNav(origin, dest, route) {
     if (!dest) return;
     var url = 'https://uri.amap.com/navigation?';
     var parts = [];
@@ -792,6 +940,10 @@
       parts.push('from=' + origin.lng.toFixed(6) + ',' + origin.lat.toFixed(6) + ',' + encodeURIComponent(origin.name || '起点'));
     }
     parts.push('to=' + dest.lng.toFixed(6) + ',' + dest.lat.toFixed(6) + ',' + encodeURIComponent(dest.name || '终点'));
+    if (route && route.waypoints && route.waypoints.length) {
+      var w = route.waypoints[0];
+      parts.push('via=' + w.lng.toFixed(6) + ',' + w.lat.toFixed(6) + ',' + encodeURIComponent(w.name || '绕行点'));
+    }
     parts.push('mode=car');
     parts.push('policy=1');
     parts.push('src=chejinjing');
@@ -962,6 +1114,10 @@
       saveJSON(KEYS.settings, state.settings);
       reanalyzeRoutes();
     });
+    $('optAvoid').addEventListener('change', function (e) {
+      state.settings.avoid = !!e.target.checked;
+      saveJSON(KEYS.settings, state.settings);
+    });
     $('planBtn').addEventListener('click', planRoutes);
     $('routeResults').addEventListener('click', function (e) {
       var t = e.target;
@@ -972,8 +1128,8 @@
           state.expandedIdx = state.expandedIdx === idx ? -1 : idx;
           renderRouteCards();
         } else if (actBtn.dataset.act === 'nav') {
-          var o = state.origin ? state.origin : (state.lastPlan && state.lastPlan.origin ? state.lastPlan.origin : 'my');
-          openAmapNav(state.origin ? state.origin : 'my', state.dest);
+          var org = state.origin ? state.origin : ((state.lastPlan && state.lastPlan.origin) ? state.lastPlan.origin : 'my');
+          openAmapNav(org, state.dest, state.routes[idx]);
         }
         return;
       }
