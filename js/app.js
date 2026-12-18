@@ -54,12 +54,13 @@
     feedback: loadJSON(KEYS.feedback, {}),
     history: loadJSON(KEYS.history, []),
     places: loadJSON(KEYS.places, []),
-    settings: Object.assign({ permitValid: false, ignoreOuter: false, avoid: true }, loadJSON(KEYS.settings, {})),
+    settings: Object.assign({ permitValid: false, ignoreOuter: false }, loadJSON(KEYS.settings, {})),
     selectedCamera: null,
     viewPlace: null,
     origin: null,        // null 表示“我的位置”
     dest: null,
     routes: [],
+    baseRoute: null,     // 直达基准路线（不展示，仅用于对比绕行收益与重算）
     activeRouteIdx: 0,
     expandedIdx: -1,
     overlays: [],
@@ -580,7 +581,6 @@
     else { df.textContent = '选择终点'; df.classList.add('placeholder'); }
     $('optPermit').checked = !!state.settings.permitValid;
     $('optIgnoreOuter').checked = !!state.settings.ignoreOuter;
-    $('optAvoid').checked = state.settings.avoid !== false;
   }
 
   /** 调一次高德驾车规划（可带途经点），返回原始 route 或 null */
@@ -643,11 +643,12 @@
 
   /**
    * 避开摄像头：以直达路线为基准，在路线上取若干位置向道路两侧偏移生成“绕行途经点”，
-   * 让高德按途经点重新规划，比较沿线风险，保留风险更低且绕行代价可接受的一条。
+   * 让高德按途经点重新规划，比较沿线风险，选出风险更低且绕行代价可接受的一条。
+   * 返回 { route: 最终展示的绕行路线, base: 直达基准路线（仅用于对比和本机重算）, tried, improved }
    */
   function planAvoiding(origin, dest, onProgress) {
     return planDirect(origin, dest).then(function (base) {
-      if (base.summary.score === 0) return { routes: [base], tried: 0, improved: false, base: base };
+      if (base.summary.score === 0) return { route: base, base: base, tried: 0, improved: false };
       var maxExtraDist = Math.max(4000, base.dist * 0.35);
       var maxExtraTime = Math.max(900, base.time * 0.4);
       var d1 = Math.max(600, Math.min(1800, base.geo.total * 0.075));
@@ -701,9 +702,9 @@
       }).then(function (out) {
         if (out.best) {
           out.best.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
-          return { routes: [out.best, base], tried: out.tried, improved: true, base: base };
+          return { route: out.best, base: base, tried: out.tried, improved: true };
         }
-        return { routes: [base], tried: out.tried, improved: false, base: base };
+        return { route: base, base: base, tried: out.tried, improved: false };
       });
     });
   }
@@ -720,38 +721,35 @@
     $('routeResults').innerHTML = '';
     btn.disabled = true;
 
-    var avoid = state.settings.avoid !== false;
     var originPromise = state.origin ? Promise.resolve(state.origin) : getMyLocation(false);
     originPromise.then(function (origin) {
-      statusEl.textContent = avoid ? '正在规划路线并尝试避开摄像头…' : '正在规划路线…';
-      var p = avoid
-        ? planAvoiding(origin, state.dest, function (msg) { statusEl.textContent = msg; })
-        : planDirect(origin, state.dest).then(function (base) { return { routes: [base], tried: 0, improved: false, base: base }; });
-      return p.then(function (out) { out.origin = origin; return out; });
+      statusEl.textContent = '正在规划绕行路线并避开摄像头…';
+      return planAvoiding(origin, state.dest, function (msg) { statusEl.textContent = msg; })
+        .then(function (out) { out.origin = origin; return out; });
     }).then(function (out) {
       var origin = out.origin;
-      var routes = out.routes;
-      routes.forEach(function (r, i) { r.idx = i; });
-      if (!routes.length) throw new Error('没有可用的路线方案');
-      state.routes = routes;
+      var route = out.route;
+      var base = out.base;
+      route.idx = 0;
+      state.baseRoute = base;
+      state.routes = [route];
       state.activeRouteIdx = 0;
       state.expandedIdx = -1;
       state.lastPlan = { origin: origin, dest: state.dest };
-      if (out.improved && out.routes.length > 1) {
-        var best = out.routes[0], base = out.routes[1];
-        var gain = base.summary.high !== best.summary.high
-          ? '高风险 ' + base.summary.high + ' → ' + best.summary.high
-          : '风险分 ' + base.summary.score + ' → ' + best.summary.score;
+      if (out.improved) {
+        var gain = base.summary.high !== route.summary.high
+          ? '高风险 ' + base.summary.high + ' → ' + route.summary.high
+          : '风险分 ' + base.summary.score + ' → ' + route.summary.score;
         statusEl.textContent = '已找到风险更低的绕行方案：' + gain +
-          '（多 ' + G.formatDistance(best.dist - base.dist) + ' / ' + fmtTime(best.time - base.time) + '），下方可切换直达方案对比。';
-      } else if (avoid && out.tried) {
-        statusEl.textContent = '已尝试 ' + out.tried + ' 个绕行方向，未找到比直达更低风险的路线，已显示直达方案。';
-      } else if (out.base && out.base.summary.score === 0) {
-        statusEl.textContent = '此路线未匹配到摄像头（仅供参考），已显示直达方案。';
+          '（多 ' + G.formatDistance(route.dist - base.dist) + ' / ' + fmtTime(route.time - base.time) + '）。';
+      } else if (out.tried) {
+        statusEl.textContent = '已尝试 ' + out.tried + ' 个绕行方向，未找到比直达更低风险的路线，仍按推荐路线显示（下方风险点仅供参考）。';
+      } else if (base.summary.score === 0) {
+        statusEl.textContent = '此路线未匹配到摄像头（仅供参考）。';
       } else {
         statusEl.textContent = '已规划推荐路线，地图上标出了沿线风险点。';
       }
-      saveHistory(origin, state.dest, routes);
+      saveHistory(origin, state.dest, state.routes);
       renderRouteCards();
       selectRoute(0);
     }).catch(function (err) {
@@ -787,9 +785,7 @@
           }).join('') + '</div>';
         }
       }
-      var tagHtml = r.tag === 'avoid'
-        ? '<span class="route-tag avoid">绕行方案</span>'
-        : (state.routes.length > 1 ? '<span class="route-tag">直达方案</span>' : '');
+      var tagHtml = '';
       var compareHtml = '';
       if (r.tag === 'avoid' && r.vsBase) {
         var cmp = r.vsBase.high !== s.high
@@ -799,7 +795,7 @@
           '，多 ' + G.formatDistance(r.dist - r.vsBase.dist) + ' / ' + fmtTime(r.time - r.vsBase.time) + '</div>';
       }
       return '<div class="route-card' + (i === state.activeRouteIdx ? ' active' : '') + '" data-idx="' + i + '">' +
-        '<div class="route-card-head"><span class="route-name">方案 ' + (i + 1) + '</span>' + tagHtml +
+        '<div class="route-card-head"><span class="route-name">' + (state.routes.length > 1 ? '方案 ' + (i + 1) : (r.tag === 'avoid' ? '绕行路线' : '推荐路线')) + '</span>' + tagHtml +
         '<span class="route-time">' + fmtTime(r.time) + '</span>' +
         '<span class="route-dist">' + G.formatDistance(r.dist) + (r.tolls ? ' · 过路费 ' + r.tolls + ' 元' : '') + '</span></div>' +
         compareHtml +
@@ -917,17 +913,20 @@
   function reanalyzeRoutes() {
     if (!state.routes.length) return;
     var opts = routeOptions();
+    var base = state.baseRoute;
+    if (base && state.routes.indexOf(base) === -1) {
+      var ab = G.matchRoute(base.geo, state.cameras, opts);
+      base.hits = ab.hits;
+      base.summary = ab.summary;
+    }
     state.routes.forEach(function (r) {
       var a = G.matchRoute(r.geo, state.cameras, opts);
       r.hits = a.hits;
       r.summary = a.summary;
+      if (r.tag === 'avoid' && base && r !== base) {
+        r.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
+      }
     });
-    var base = state.routes.filter(function (r) { return r.tag === 'direct'; })[0];
-    if (base) {
-      state.routes.forEach(function (r) {
-        if (r.tag === 'avoid') r.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
-      });
-    }
     renderRouteCards();
     if (state.map) drawRoute();
   }
@@ -1113,10 +1112,6 @@
       state.settings.ignoreOuter = !!e.target.checked;
       saveJSON(KEYS.settings, state.settings);
       reanalyzeRoutes();
-    });
-    $('optAvoid').addEventListener('change', function (e) {
-      state.settings.avoid = !!e.target.checked;
-      saveJSON(KEYS.settings, state.settings);
     });
     $('planBtn').addEventListener('click', planRoutes);
     $('routeResults').addEventListener('click', function (e) {

@@ -109,7 +109,6 @@
       </div>
     </div>
     <div class="route-opts">
-      <label class="chk"><input type="checkbox" id="optAvoid"><span>自动绕开摄像头</span></label>
       <label class="chk"><input type="checkbox" id="optPermit"><span>已办有效进京证</span></label>
       <label class="chk"><input type="checkbox" id="optIgnoreOuter"><span>忽略六环外摄像头</span></label>
     </div>
@@ -118,7 +117,7 @@
     </div>
     <div id="routeStatus" class="route-status"></div>
     <div id="routeResults" class="route-results"></div>
-    <p class="tiny-note">说明：路线与耗时来自高德；勾选“自动绕开摄像头”后，会在直达路线基础上向道路两侧偏移自动尝试多条绕行路线，选出风险更低的一条（完全避开所有摄像头通常做不到）。风险点为按“距离≤35m + 同向抓拍”匹配的参考结果，不保证与实际一致；跳转高德导航时如为绕行方案，会把绕行途经点一并发给高德。</p>
+    <p class="tiny-note">说明：路线与耗时来自高德；规划时会以直达路线为基准，向道路两侧偏移自动尝试多条绕行路线，直接给出风险更低的一条（完全避开所有摄像头通常做不到；无可改路线时显示推荐路线）。风险点为按“距离≤35m + 同向抓拍”匹配的参考结果，不保证与实际一致；跳转高德导航时会把绕行途经点一并发给高德。</p>
   </section>
 
   <!-- 我的 -->
