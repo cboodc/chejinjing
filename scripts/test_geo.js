@@ -83,4 +83,13 @@ approx(mid.bearing, 90, 0.5, 'mid point bearing');
 approx(G.pointAtFraction(route, 0).lng, 116.40, 1e-6, 'start point');
 approx(G.pointAtFraction(route, 1).lng, 116.42, 1e-6, 'end point');
 
+// WGS-84 -> GCJ-02
+(function () {
+  var p = G.wgs84ToGcj02(116.391349, 39.907325); // 天安门附近 WGS84
+  approx(p.lng, 116.39746, 0.0003, 'gcj lng');
+  approx(p.lat, 39.90868, 0.0003, 'gcj lat');
+  var o = G.wgs84ToGcj02(-0.1276, 51.5072); // 伦敦：境外不偏移
+  approx(o.lng, -0.1276, 1e-9, 'outside china lng');
+  approx(o.lat, 51.5072, 1e-9, 'outside china lat');
+})();
 console.log('all geo tests passed');

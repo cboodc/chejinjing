@@ -67,7 +67,6 @@
     userLoc: null,
     userMarker: null,
     geoWatching: false,
-    geolocation: null,
     placeSearch: null,
     geocoder: null,
     search: { mode: null, seq: 0, timer: null, results: [], hint: '' },
@@ -362,7 +361,9 @@
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2400);
+    // 长提示（如权限指引）多停留一会儿
+    var ms = msg.length > 24 ? Math.min(9000, 2400 + msg.length * 90) : 2400;
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, ms);
   }
 
   // ---------------- 摄像头详情 ----------------
@@ -513,32 +514,55 @@
   }
 
   // ---------------- 定位 ----------------
-  function getMyLocation(silent) {
+  // 直接用浏览器原生定位（高德 Geolocation 组件在 iOS Safari 上超时/报错较多，且错误信息含糊）；
+  // 拿到 WGS-84 坐标后自己换算成高德用的 GCJ-02。
+  function geoErrText(code) {
+    if (code === 1) {
+      return '定位权限被拒绝。请点 Safari 地址栏左侧的“aA”/页面菜单按钮 →“网站设置”→“位置”改为“允许”；' +
+        '再到 设置→隐私与安全性→定位服务→Safari 网站 选“使用 App 期间”。' +
+        '若已“添加到主屏幕”，请先在 Safari 里打开本页允许一次定位，再从桌面图标进入。';
+    }
+    if (code === 2) return '暂时拿不到位置。请确认系统“定位服务”已开启，并到室外或窗边重试。';
+    if (code === 3) return '定位超时。室内 GPS 信号弱，请到窗边或室外重试。';
+    return '无法获取当前位置';
+  }
+
+  function nativeGeolocate(opts) {
     return new Promise(function (resolve, reject) {
-      if (!window.AMap || !AMap.Geolocation) return reject(new Error('定位组件未加载'));
-      if (!state.geolocation) {
-        state.geolocation = new AMap.Geolocation({
-          enableHighAccuracy: true,
-          timeout: 10000,
-          showButton: false,
-          showMarker: false,
-          showCircle: false,
-          panToLocation: false
-        });
-      }
-      state.geolocation.getCurrentPosition(function (status, result) {
-        if (status === 'complete' && result && result.position) {
-          var lng = typeof result.position.getLng === 'function' ? result.position.getLng() : result.position.lng;
-          var lat = typeof result.position.getLat === 'function' ? result.position.getLat() : result.position.lat;
-          state.userLoc = { lng: +lng, lat: +lat };
-          drawUserMarker();
-          resolve({ name: '我的位置', lng: +lng, lat: +lat, address: result.formattedAddress || '' });
-        } else {
-          var msg = (result && result.message) ? result.message : '定位失败';
-          if (!silent) toast('定位失败：' + msg + '（请允许定位权限并开启 GPS）');
-          reject(new Error(msg));
-        }
+      // 必须在用户点击的同步调用链里发起，Safari 才会弹出定位授权
+      navigator.geolocation.getCurrentPosition(resolve, reject, opts);
+    });
+  }
+
+  function getMyLocation(silent) {
+    function fail(msg) {
+      if (!silent) toast('定位失败：' + msg);
+      return Promise.reject(new Error(msg));
+    }
+    if (!window.isSecureContext) return fail('当前不是 HTTPS 页面，浏览器不允许网页定位');
+    if (!navigator.geolocation) return fail('当前浏览器不支持定位');
+
+    // 第一步高精度短超时；iOS 室内 GPS 冷启动常超时，第二步换网络定位并放宽超时
+    var tries = [
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 },
+      { enableHighAccuracy: false, timeout: 20000, maximumAge: 300000 }
+    ];
+    function attempt(i) {
+      return nativeGeolocate(tries[i]).catch(function (err) {
+        var code = err && err.code;
+        if (code === 1) throw new Error(geoErrText(1));
+        if (i + 1 < tries.length) return attempt(i + 1);
+        throw new Error(geoErrText(code));
       });
+    }
+    return attempt(0).then(function (pos) {
+      var gcj = G.wgs84ToGcj02(pos.coords.longitude, pos.coords.latitude);
+      state.userLoc = { lng: gcj.lng, lat: gcj.lat };
+      drawUserMarker();
+      return { name: '我的位置', lng: gcj.lng, lat: gcj.lat, address: '' };
+    }).catch(function (err) {
+      if (!silent && err && err.message) toast('定位失败：' + err.message);
+      throw err;
     });
   }
 
@@ -755,10 +779,7 @@
     }).catch(function (err) {
       statusEl.className = 'route-status error';
       statusEl.textContent = (err && err.message) ? err.message : '路线规划失败';
-      if (err && /定位/.test(err.message || '')) {
-        // 定位失败时让用户手选起点
-        openSearch('origin');
-      }
+      // 定位失败不自动弹搜索盖住提示；用户可自行点“起点”手选位置
     }).then(function () { btn.disabled = false; });
   }
 
