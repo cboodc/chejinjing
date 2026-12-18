@@ -171,7 +171,7 @@
   function updateMapInfo() {
     var el = $('mapInfo');
     if (!el) return;
-    el.textContent = '数据 ' + (state.version || '-') + ' · 共 ' + state.cameras.length + ' 个点';
+    el.textContent = 'v' + (CFG.version || '-') + ' · 数据 ' + (state.version || '-') + ' · 共 ' + state.cameras.length + ' 个点';
   }
 
   // ---------------- 地图 ----------------
@@ -291,7 +291,7 @@
       } catch (e) { /* 忽略单层异常 */ }
     });
     var info = $('mapInfo');
-    if (info) info.textContent = '显示 ' + shown + ' · 共 ' + state.cameras.length + ' 点';
+    if (info) info.textContent = 'v' + (CFG.version || '-') + ' · 显示 ' + shown + ' · 共 ' + state.cameras.length + ' 点';
   }
 
   function onMapClick(e) {
@@ -1046,7 +1046,8 @@
 
     // 数据与设置
     html += '<div class="mine-section"><div class="sec-head"><h3>数据与设置</h3></div>' +
-      '<div class="data-box"><div>数据版本：<b>' + esc(state.version || '-') + '</b> · 共 <b>' + state.cameras.length + '</b> 条</div>' +
+      '<div class="data-box"><div>程序版本：<b>v' + esc(CFG.version || '-') + '</b></div>' +
+      '<div>数据版本：<b>' + esc(state.version || '-') + '</b> · 共 <b>' + state.cameras.length + '</b> 条</div>' +
       '<div>更新时间：' + esc(state.updatedAt || '-') + '</div>' +
       '<div>本机标记：' + Object.keys(state.feedback).length + ' 条 · 历史路线：' + state.history.length + ' 条 · 常用地点：' + state.places.length + ' 个</div>' +
       '<div class="data-actions"><button class="btn tiny primary" data-action="check-update" type="button">检查摄像头数据更新</button>' +
@@ -1243,6 +1244,20 @@
   function registerSW() {
     if (!('serviceWorker' in navigator)) return;
     if (!/^https?:/.test(location.protocol)) return;
-    navigator.serviceWorker.register('./sw.js').catch(function () { /* 忽略注册失败（如 file:// 或隐私模式） */ });
+    var hadController = !!navigator.serviceWorker.controller;
+    var reloaded = false;
+    // 新版本 Service Worker 接管后自动刷新一次，避免手机一直用旧缓存的页面
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadController || reloaded) return;
+      reloaded = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(function (reg) {
+      try { reg.update(); } catch (e) {}
+      // 每次切回前台再检查一次更新
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') { try { reg.update(); } catch (e) {} }
+      });
+    }).catch(function () { /* 忽略注册失败（如 file:// 或隐私模式） */ });
   }
 })();
