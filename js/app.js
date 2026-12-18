@@ -61,6 +61,8 @@
     dest: null,
     routes: [],
     baseRoute: null,     // 直达基准路线（不展示，仅用于对比绕行收益与重算）
+    probeLog: [],        // 逐条尝试绕行路线的过程记录
+    probing: false,
     activeRouteIdx: 0,
     expandedIdx: -1,
     overlays: [],
@@ -667,68 +669,98 @@
 
   /**
    * 避开摄像头：以直达路线为基准，在路线上取若干位置向道路两侧偏移生成“绕行途经点”，
-   * 让高德按途经点重新规划，比较沿线风险，选出风险更低且绕行代价可接受的一条。
-   * 返回 { route: 最终展示的绕行路线, base: 直达基准路线（仅用于对比和本机重算）, tried, improved }
+   * 一条路一条路地按途经点让高德重新规划，逐条比较沿线风险：
+   *  - 绕行代价可接受（多走 ≤ max(4km, 35%)、多花 ≤ max(15min, 40%)）且风险分更低才算“更好”；
+   *  - 每试完一条通过 ui.onResult 回调返回结果（供界面实时展示尝试记录与候选路线）；
+   *  - 一旦某条绕行路线高风险降到 0，就提前结束尝试。
+   * 返回 { route, base, tried, improved, log }
    */
-  function planAvoiding(origin, dest, onProgress) {
+  function planAvoiding(origin, dest, ui) {
+    ui = ui || {};
+    var log = [];
+    function jobLabel(job) {
+      return '路线 ' + Math.round(job.f * 100) + '% 处' + (job.side > 0 ? '右侧' : '左侧') +
+        '绕行 ' + (job.dist >= 1000 ? (job.dist / 1000).toFixed(1) + ' km' : Math.round(job.dist) + ' m');
+    }
     return planDirect(origin, dest).then(function (base) {
-      if (base.summary.score === 0) return { route: base, base: base, tried: 0, improved: false };
+      if (base.summary.score === 0) return { route: base, base: base, tried: 0, improved: false, log: log };
       var maxExtraDist = Math.max(4000, base.dist * 0.35);
       var maxExtraTime = Math.max(900, base.time * 0.4);
       var d1 = Math.max(600, Math.min(1800, base.geo.total * 0.075));
+      var d2 = Math.min(3600, d1 * 2);
       var jobs = [];
       [0.2, 0.35, 0.5, 0.65, 0.8].forEach(function (f) {
         jobs.push({ f: f, side: 1, dist: d1 });
         jobs.push({ f: f, side: -1, dist: d1 });
       });
+      var more = [
+        { f: 0.35, side: 1, dist: d2 }, { f: 0.35, side: -1, dist: d2 },
+        { f: 0.65, side: 1, dist: d2 }, { f: 0.65, side: -1, dist: d2 }
+      ];
+      var best = null, tried = 0, stopEarly = false;
 
-      function runProbes(jobList, best) {
-        var done = 0;
-        var idx = 0;
-        function worker() {
-          if (idx >= jobList.length) return Promise.resolve();
-          var job = jobList[idx++];
+      function runList(list, total) {
+        var i = 0;
+        function step() {
+          if (i >= list.length || stopEarly) return Promise.resolve();
+          var job = list[i++];
+          var seq = tried + 1;
+          tried++;
           var p = G.pointAtFraction(base.geo, job.f);
-          if (!p) return worker();
+          if (!p) return step();
           var w = G.offsetLngLat(p.lng, p.lat, p.bearing + job.side * 90, job.dist);
-          var seq = done + 1;
-          onProgress && onProgress('正在尝试绕行方案（第 ' + seq + ' / ' + jobList.length + ' 个方向）…');
+          var info = { seq: seq, total: total, label: jobLabel(job) };
+          ui.onAttempt && ui.onAttempt(info);
+          ui.onProgress && ui.onProgress('正在一条一条尝试绕行路线：第 ' + seq + ' / ' + total + ' 条（' + info.label + '）…');
           return searchDriving(origin, dest, [w]).then(function (raw) {
-            done++;
             var c = makeRoute(raw, [{ lng: w.lng, lat: w.lat, name: '绕行点' }], 'avoid');
-            if (c && (c.dist - base.dist) <= maxExtraDist && (c.time - base.time) <= maxExtraTime &&
-                (best ? routeBetter(c, best) : routeBetter(c, base))) {
-              best = c;
+            var rec = { seq: seq, total: total, label: info.label, ok: !!c, accepted: false };
+            if (!c) {
+              rec.reason = '高德未能规划出路线';
+            } else {
+              var extraD = c.dist - base.dist, extraT = c.time - base.time;
+              rec.high = c.summary.high; rec.normal = c.summary.normal; rec.trial = c.summary.trial;
+              rec.score = c.summary.score; rec.dist = c.dist; rec.time = c.time;
+              rec.extraD = extraD; rec.extraT = extraT;
+              var over = extraD > maxExtraDist || extraT > maxExtraTime;
+              var better = best ? routeBetter(c, best) : routeBetter(c, base);
+              if (over) {
+                rec.reason = '绕行代价太大（' + extraLabel(extraD, extraT) + '）';
+              } else if (!better) {
+                rec.reason = '风险没有比当前方案更低';
+              } else {
+                best = c;
+                rec.accepted = true;
+                if (c.summary.high === 0 || c.summary.score === 0) {
+                  stopEarly = true;
+                  rec.reason = '高风险已为 0，停止继续尝试';
+                } else {
+                  rec.reason = '暂定为最佳方案';
+                }
+              }
             }
-            return worker();
+            log.push(rec);
+            ui.onResult && ui.onResult(rec, c);
+            return step();
           });
         }
-        // 同时跑 3 个探测，控制次数也加快速度
-        var workers = [];
-        for (var k = 0; k < 3; k++) workers.push(worker());
-        return Promise.all(workers).then(function () {
-          return { best: best, tried: jobList.length };
-        });
+        return step();
       }
 
-      var initialBest = null;
-      // 初筛：小偏移探 6 个方向；若没找到更优，再试 2 倍偏移的 4 个方向
-      return runProbes(jobs, initialBest).then(function (out) {
-        if (out.best) return { best: out.best, tried: out.tried };
-        var d2 = Math.min(3600, d1 * 2);
-        var more = [
-          { f: 0.35, side: 1, dist: d2 }, { f: 0.35, side: -1, dist: d2 },
-          { f: 0.65, side: 1, dist: d2 }, { f: 0.65, side: -1, dist: d2 }
-        ];
-        return runProbes(more, null).then(function (o2) {
-          return { best: o2.best, tried: out.tried + o2.tried };
-        });
-      }).then(function (out) {
-        if (out.best) {
-          out.best.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
-          return { route: out.best, base: base, tried: out.tried, improved: true };
+      function extraLabel(extraD, extraT) {
+        return (extraD >= 0 ? '多 ' : '少 ') + G.formatDistance(Math.abs(extraD)) +
+          ' / ' + (extraT >= 0 ? '多 ' : '少 ') + fmtTime(Math.abs(extraT));
+      }
+
+      return runList(jobs, jobs.length).then(function () {
+        if (best || stopEarly) return null;
+        return runList(more, jobs.length + more.length);
+      }).then(function () {
+        if (best) {
+          best.vsBase = { high: base.summary.high, score: base.summary.score, dist: base.dist, time: base.time };
+          return { route: best, base: base, tried: tried, improved: true, log: log };
         }
-        return { route: base, base: base, tried: out.tried, improved: false };
+        return { route: base, base: base, tried: tried, improved: false, log: log };
       });
     });
   }
@@ -743,13 +775,30 @@
     statusEl.className = 'route-status';
     statusEl.textContent = '正在定位并规划路线…';
     $('routeResults').innerHTML = '';
+    state.probeLog = [];
+    state.probing = true;
+    renderProbeLog();
+    if (state.map) clearOverlays();
     btn.disabled = true;
 
     var originPromise = state.origin ? Promise.resolve(state.origin) : getMyLocation(false);
     originPromise.then(function (origin) {
       statusEl.textContent = '正在规划绕行路线并避开摄像头…';
-      return planAvoiding(origin, state.dest, function (msg) { statusEl.textContent = msg; })
-        .then(function (out) { out.origin = origin; return out; });
+      return planAvoiding(origin, state.dest, {
+        onProgress: function (msg) { statusEl.textContent = msg; },
+        onAttempt: function (info) {
+          state.probeLog.push({ seq: info.seq, total: info.total, label: info.label, trying: true });
+          renderProbeLog();
+        },
+        onResult: function (rec, c) {
+          var log = state.probeLog;
+          var last = log[log.length - 1];
+          if (last && last.trying && last.seq === rec.seq) log[log.length - 1] = rec;
+          else log.push(rec);
+          renderProbeLog();
+          if (c) drawProbeCandidate(c);
+        }
+      }).then(function (out) { out.origin = origin; return out; });
     }).then(function (out) {
       var origin = out.origin;
       var route = out.route;
@@ -760,14 +809,16 @@
       state.activeRouteIdx = 0;
       state.expandedIdx = -1;
       state.lastPlan = { origin: origin, dest: state.dest };
+      state.probing = false;
+      renderProbeLog();
       if (out.improved) {
         var gain = base.summary.high !== route.summary.high
           ? '高风险 ' + base.summary.high + ' → ' + route.summary.high
           : '风险分 ' + base.summary.score + ' → ' + route.summary.score;
-        statusEl.textContent = '已找到风险更低的绕行方案：' + gain +
+        statusEl.textContent = '已逐条尝试 ' + out.tried + ' 条绕行路线，选中风险更低的一条：' + gain +
           '（多 ' + G.formatDistance(route.dist - base.dist) + ' / ' + fmtTime(route.time - base.time) + '）。';
       } else if (out.tried) {
-        statusEl.textContent = '已尝试 ' + out.tried + ' 个绕行方向，未找到比直达更低风险的路线，仍按推荐路线显示（下方风险点仅供参考）。';
+        statusEl.textContent = '已逐条尝试 ' + out.tried + ' 条绕行路线，未找到比直达更低风险的路线，仍按推荐路线显示（下方风险点仅供参考）。';
       } else if (base.summary.score === 0) {
         statusEl.textContent = '此路线未匹配到摄像头（仅供参考）。';
       } else {
@@ -777,10 +828,82 @@
       renderRouteCards();
       selectRoute(0);
     }).catch(function (err) {
+      state.probing = false;
+      renderProbeLog();
       statusEl.className = 'route-status error';
       statusEl.textContent = (err && err.message) ? err.message : '路线规划失败';
       // 定位失败不自动弹搜索盖住提示；用户可自行点“起点”手选位置
     }).then(function () { btn.disabled = false; });
+  }
+
+  /** 渲染“一条一条尝试绕行路线”的过程记录（规划中实时更新，完成后保留汇总） */
+  function renderProbeLog() {
+    var box = $('probeLog');
+    if (!box) return;
+    var log = state.probeLog || [];
+    if (!log.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+    box.classList.remove('hidden');
+    var done = 0;
+    var rows = log.map(function (r) {
+      if (r.trying) {
+        return '<div class="probe-row trying"><span class="probe-seq">' + r.seq + '</span>' +
+          '<div class="probe-main"><div class="probe-label">' + esc(r.label) + '</div>' +
+          '<div class="probe-sub">正在计算这条路线并检查沿线摄像头…</div></div>' +
+          '<span class="probe-flag trying">尝试中</span></div>';
+      }
+      done++;
+      var cls = r.accepted ? 'ok' : (r.ok ? 'no' : 'fail');
+      var sub;
+      if (r.ok) {
+        var extra = (r.extraD >= 0 ? '多 ' : '少 ') + G.formatDistance(Math.abs(r.extraD)) +
+          ' / ' + (r.extraT >= 0 ? '多 ' : '少 ') + fmtTime(Math.abs(r.extraT));
+        sub = '高风险 ' + r.high + ' · 一般 ' + r.normal + ' · 存疑 ' + r.trial + ' · ' + extra + ' · ' + r.reason;
+      } else {
+        sub = r.reason || '未能规划出路线';
+      }
+      return '<div class="probe-row ' + cls + '"><span class="probe-seq">' + r.seq + '</span>' +
+        '<div class="probe-main"><div class="probe-label">' + esc(r.label) + '</div>' +
+        '<div class="probe-sub">' + esc(sub) + '</div></div>' +
+        '<span class="probe-flag ' + cls + '">' + (r.accepted ? '采用' : (r.ok ? '放弃' : '失败')) + '</span></div>';
+    }).join('');
+    var head = '<div class="probe-head"><span>绕行尝试记录</span><span>' +
+      (state.probing ? '逐条尝试中 · 已试 ' + done + ' 条' : '共 ' + done + ' 条') + '</span></div>';
+    box.innerHTML = head + '<div class="probe-rows">' + rows + '</div>';
+    var rowsEl = box.querySelector('.probe-rows');
+    if (rowsEl) rowsEl.scrollTop = rowsEl.scrollHeight;
+  }
+
+  /** 在规划过程中把“当前正在尝试的那条候选路线”画到地图上（虚线 + 途经点 + 高风险点） */
+  function drawProbeCandidate(c) {
+    if (!state.map || !window.AMap || !c) return;
+    clearOverlays();
+    var line = new AMap.Polyline({
+      path: c.geo.points.map(function (p) { return [p.lng, p.lat]; }),
+      strokeColor: '#7c3aed',
+      strokeWeight: 5,
+      strokeOpacity: 0.45,
+      strokeStyle: 'dashed',
+      zIndex: 40
+    });
+    state.map.add(line);
+    state.overlays.push(line);
+    (c.waypoints || []).forEach(function (w) {
+      var wm = new AMap.CircleMarker({
+        center: [w.lng, w.lat], radius: 5, strokeColor: '#fff', strokeWeight: 2,
+        fillColor: '#7c3aed', fillOpacity: 0.85, zIndex: 60
+      });
+      state.map.add(wm);
+      state.overlays.push(wm);
+    });
+    c.hits.forEach(function (h) {
+      if (h.level !== 'high') return;
+      var cm = new AMap.CircleMarker({
+        center: [h.cam.lng, h.cam.lat], radius: 5.5, strokeColor: '#fff', strokeWeight: 2,
+        fillColor: '#e5484d', fillOpacity: 0.9, zIndex: 62
+      });
+      state.map.add(cm);
+      state.overlays.push(cm);
+    });
   }
 
   function renderRouteCards() {

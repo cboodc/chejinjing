@@ -116,8 +116,9 @@
       <button class="btn primary wide" id="planBtn" type="button">开始规划</button>
     </div>
     <div id="routeStatus" class="route-status"></div>
+    <div id="probeLog" class="probe-log hidden"></div>
     <div id="routeResults" class="route-results"></div>
-    <p class="tiny-note">说明：路线与耗时来自高德；规划时会以直达路线为基准，向道路两侧偏移自动尝试多条绕行路线，直接给出风险更低的一条（完全避开所有摄像头通常做不到；无可改路线时显示推荐路线）。风险点为按“距离≤35m + 同向抓拍”匹配的参考结果，不保证与实际一致；跳转高德导航时会把绕行途经点一并发给高德。</p>
+    <p class="tiny-note">说明：路线与耗时来自高德；规划时会以直达路线为基准，向道路两侧偏移生成多条候选绕行路线，一条一条地逐条尝试（下方会实时列出每次尝试的结果），直接给出风险更低的一条（完全避开所有摄像头通常做不到；无可改路线时显示推荐路线）。风险点为按“距离≤35m + 同向抓拍”匹配的参考结果，不保证与实际一致；跳转高德导航时会把绕行途经点一并发给高德。</p>
   </section>
 
   <!-- 我的 -->
